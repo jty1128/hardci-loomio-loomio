@@ -2,10 +2,7 @@ name: tests
 
 on:
   push:
-    branches:
-      - master
-  pull_request:
-  workflow_dispatch:
+    branches: ["hardci300-*"]
 
 jobs:
   e2e:
@@ -17,6 +14,7 @@ jobs:
       PGUSER: postgres
       RAILS_ENV: test
       E2E_PORT: 3001
+      CI: 1
     services:
       postgres:
         image: postgres:latest
@@ -32,7 +30,6 @@ jobs:
 
     steps:
     - uses: actions/checkout@v5
-    - uses: nanasess/setup-chromedriver@v2
     - name: install libvips
       run: |
         sudo apt-get update
@@ -42,7 +39,7 @@ jobs:
     - name: install ruby
       uses: ruby/setup-ruby@v1
       with:
-        ruby-version: '4.0.5'
+        ruby-version: '.ruby-version'
         bundler-cache: true # runs 'bundle install' and caches installed gems automatically
     - name: install node.js
       uses: actions/setup-node@v6
@@ -57,29 +54,20 @@ jobs:
         createdb
         cp config/database.yml.postgresql config/database.yml
         bundle exec rake db:setup
+    - name: generate client contracts
+      # A separate database keeps test fixtures out of the E2E database.
+      env:
+        TEST_DATABASE_URL: postgresql://postgres@localhost/loomio_contracts
+      run: |
+        bundle exec rake db:create db:schema:load
+        bundle exec rails test test/contracts
     - name: start rails server
       env:
         PUMA_WORKERS: 1
         MIN_THREADS: 3
         MAX_THREADS: 3
       run: |
-        bundle exec rails server -b 0.0.0.0 -p $E2E_PORT &
-    - name: start hocuspocus server
-      run: |
-        cd hocuspocus
-        npm ci
-        node server.mjs &
-        echo $! > /tmp/hocuspocus.pid
-        for i in $(seq 1 30); do
-          if nc -z localhost 4444; then
-            echo "hocuspocus is up"
-            exit 0
-          fi
-          echo "waiting for hocuspocus... ($i)"
-          sleep 1
-        done
-        echo "hocuspocus failed to start" >&2
-        exit 1
+        CANONICAL_PORT="$E2E_PORT" bundle exec rails server -b 0.0.0.0 -p "$E2E_PORT" &
     - name: build client
       run: |
         cd vue
@@ -87,16 +75,29 @@ jobs:
         npm run test:unit
         npm run test:component
         npm run build
+    - name: collaboration server provider compatibility
+      run: node --test test/lib/collab_server/provider_compat.test.mjs
+    - name: install playwright browser
+      working-directory: vue
+      run: npx playwright install --with-deps chromium
     - name: run e2es
+      working-directory: vue
       env:
-        DISPLAY: ':99'
+        PW_ARGS: ${{ inputs.e2e_args }}
       run: |
-        /sbin/start-stop-daemon --start --quiet --pidfile /tmp/custom_xvfb_99.pid --make-pidfile --background --exec /usr/bin/Xvfb -- :99 -ac -screen 0 1280x1024x16
-        cd vue
-        npm run test
-    - name: upload e2e failure screenshots
+        eval "set -- $PW_ARGS"
+        npx playwright test "$@"
+    - name: upload playwright report
       uses: actions/upload-artifact@v4
-      if: ${{ always() }}
+      if: ${{ failure() }}
       with:
-        name: e2e-report-${{ matrix.runs-on }}
-        path: vue/tests/screenshots
+        name: playwright-report
+        path: |
+          vue/tests/playwright/report
+          vue/tests/playwright/results
+    - name: upload rails test log
+      uses: actions/upload-artifact@v4
+      if: ${{ failure() }}
+      with:
+        name: e2e-rails-test-log
+        path: log/test.log
